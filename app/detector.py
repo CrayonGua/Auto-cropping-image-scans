@@ -5,6 +5,18 @@
                      -> 形态学闭/开运算 -> 外轮廓 -> 四边形逼近
     策略 B（边缘）：  Canny 边缘 -> 膨胀/闭运算把边连成闭环 -> 外轮廓 -> 四边形逼近
 策略 B 主要用来兜底“白底上的白卡片”这种策略 A 看不见的情况。
+
+Pipeline overview (English)
+---------------------------
+1. Normalise the image: downscale so the long edge is <= ``detect_max_side``,
+   convert to grayscale and blur. All work below happens on this small copy.
+2. Run candidate generators (A background difference, B Canny edges, and C
+   strong-gradient fallback when neither A nor B yields anything).
+3. Convert each surviving contour into a convex quadrilateral, score it with a
+   fill-ratio/edge-support confidence, de-duplicate overlapping results and
+   keep the largest ``max_regions`` candidates.
+4. Map the coordinates back to the original resolution. Cropping always happens
+   on the full-resolution image, never on the downscaled copy.
 """
 
 from __future__ import annotations
@@ -164,6 +176,12 @@ def detect(image_bgr: np.ndarray, cfg: dict[str, Any]) -> tuple[list[Region], st
 
 
 def _background_color(bgr: np.ndarray, border_ratio: float) -> np.ndarray:
+    """Estimate the background colour from the four border bands.
+
+    Only the outermost ``border_ratio`` fraction of the short side is sampled,
+    and the median over all four bands is used so that a small object touching
+    one edge cannot shift the estimate.
+    """
     h, w = bgr.shape[:2]
     band = max(2, int(min(h, w) * border_ratio))
     samples = np.concatenate(
@@ -180,6 +198,14 @@ def _background_color(bgr: np.ndarray, border_ratio: float) -> np.ndarray:
 def _from_background_diff(
     small: np.ndarray, gray: np.ndarray, cfg: dict[str, Any]
 ) -> list[Region]:
+    """Strategy A: segment pixels whose colour clearly differs from the background.
+
+    The per-pixel score is the maximum absolute channel difference to the
+    estimated background colour, thresholded by the noise level measured on the
+    border band (see ``_noise_threshold``). Morphological closing then fills
+    holes (e.g. printed text) and opening removes specks. If even the strongest
+    difference is tiny, the strategy gives up and lets the edge strategy decide.
+    """
     background = _background_color(small, float(cfg["border_ratio"]))
     diff = np.abs(small.astype(np.float32) - background.reshape(1, 1, 3)).max(axis=2)
     diff = np.clip(diff, 0, 255).astype(np.uint8)
@@ -236,6 +262,13 @@ def _from_gradient(gray: np.ndarray, cfg: dict[str, Any]) -> list[Region]:
 
 
 def _from_edges(gray: np.ndarray, cfg: dict[str, Any]) -> list[Region]:
+    """Strategy B: build closed loops out of Canny edges.
+
+    Canny thresholds are derived from the global median brightness so the same
+    code works for dark and bright scans. Edges are dilated and closed before
+    contour extraction; a nearly empty edge map is treated as "no evidence" and
+    returns no candidates instead of noise.
+    """
     median = float(np.median(gray))
     lower = int(max(0, 0.66 * median))
     upper = int(min(255, 1.33 * median + 15))
@@ -252,6 +285,15 @@ def _regions_from_contours(
     contours: tuple, gray: np.ndarray, shape: tuple[int, int], cfg: dict[str, Any],
     fill_bonus: bool,
 ) -> list[Region]:
+    """Turn raw contours into scored quadrilateral candidates.
+
+    Each contour is filtered by area ratio and convex-hull solidity, then
+    approximated as a quad (``_quad_from_contour``). Confidence combines the
+    fill ratio (how tightly the hull covers the quad) with the edge support
+    measured along the four sides. ``fill_bonus`` is only enabled for the
+    background-difference strategy because its mask already represents a solid
+    region; for edge-based strategies the fill ratio is not informative.
+    """
     height, width = shape
     image_area = float(height * width)
     regions: list[Region] = []
@@ -293,6 +335,12 @@ def _regions_from_contours(
 
 
 def _quad_from_contour(contour: np.ndarray) -> np.ndarray | None:
+    """Approximate a contour with a convex quadrilateral.
+
+    eps is increased step by step until the polygon approximation has exactly
+    four convex vertices. Contours with too many border artefacts rarely hit
+    that condition, so ``minAreaRect`` is used as the final fallback.
+    """
     perimeter = cv2.arcLength(contour, True)
     if perimeter <= 0:
         return None
