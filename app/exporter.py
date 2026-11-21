@@ -1,6 +1,14 @@
 """导出阶段：降采样、水印、标签命名、写盘。
 
 所有导出选项都在这里集中处理，前端只负责把选项传进来。
+
+Export pipeline (English)
+-------------------------
+For every accepted region the order is fixed: crop (perspective warp) ->
+optional downsampling -> optional watermark -> filename from template ->
+write the image -> optional sidecar JSON. Keeping this order guarantees that
+the watermark is rendered at the final resolution and that the sidecar always
+describes the file that was actually written.
 """
 
 from __future__ import annotations
@@ -33,6 +41,8 @@ _INVALID_CHARS = '<>:"/\\|?*\r\n\t'
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Return the first available font; CJK-capable fonts are tried first so
+    Chinese watermark text does not fall back to empty boxes."""
     for candidate in _FONT_CANDIDATES:
         try:
             return ImageFont.truetype(candidate, size)
@@ -59,6 +69,12 @@ def add_watermark(
     opacity: float = 0.35,
     size_ratio: float = 0.04,
 ) -> Image.Image:
+    """Draw a semi-transparent watermark on an RGBA overlay and composite it.
+
+    The font size is proportional to the short side of the image, the margin is
+    3% of the short side, and a dark outline is drawn behind the white text so
+    it stays legible on light photos as well.
+    """
     if position not in POSITIONS:
         position = "bottom-right"
     image = image.convert("RGBA")
@@ -93,6 +109,7 @@ def add_watermark(
 
 
 def sanitize_filename(text: str, max_length: int = 90) -> str:
+    """Remove characters that are invalid on Windows and collapse separators."""
     cleaned = "".join("_" if ch in _INVALID_CHARS else ch for ch in text).strip()
     cleaned = cleaned.replace(" ", "_")
     while "__" in cleaned:
@@ -101,6 +118,11 @@ def sanitize_filename(text: str, max_length: int = 90) -> str:
 
 
 def build_stem(template: str, name: str, index: int, label: str, when: str) -> str:
+    """Expand the four template placeholders and sanitise the result.
+
+    An empty or fully-sanitised-away template falls back to ``{name}_{index}``
+    so a file always gets a non-empty stem.
+    """
     text = template or "{name}_{index}"
     replacements = {
         "{name}": name,
@@ -125,6 +147,7 @@ def _unique_path(directory: Path, stem: str, fmt: str) -> Path:
 
 
 def save_image(image: Image.Image, path: Path, fmt: str, quality: int) -> None:
+    """Write JPEG with the requested quality, or PNG losslessly."""
     if fmt == "jpg":
         image.convert("RGB").save(path, "JPEG", quality=int(quality), optimize=True)
     else:

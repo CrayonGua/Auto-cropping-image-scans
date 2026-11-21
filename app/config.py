@@ -1,6 +1,10 @@
 """集中式配置。
 
 所有可调参数都放在项目根目录的 config.json，改参数不需要改代码。
+
+Resolution order (English): ``DEFAULTS`` -> ``config.json``. Only the keys
+present in the file override the defaults, so removing a line from
+``config.json`` simply restores the built-in value.
 """
 
 from __future__ import annotations
