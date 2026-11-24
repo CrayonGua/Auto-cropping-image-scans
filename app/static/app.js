@@ -1,5 +1,16 @@
 'use strict';
 
+/* Client structure (English)
+ * --------------------------
+ * state.items : one record per imported image (status, quad, candidate regions,
+ *               crop result, rotation). Every render function reads from here,
+ *               so UI code never keeps its own copy of the data.
+ * view        : transient canvas state (loaded image, current drag mode/start point).
+ * api()       : the only JSON POST helper; non-2xx responses throw an Error with
+ *               the backend `detail` message.
+ * Main flow   : uploadFiles() -> detectItem() -> acceptItem() -> exportAll().
+ */
+
 // ---------------------------------------------------------------- 状态
 
 const STATUS_TEXT = {
@@ -424,6 +435,8 @@ canvas.addEventListener('pointercancel', endDrag);
 
 // ---------------------------------------------------------------- 上传与检测
 
+// Uploads the selected files, then runs detection on each accepted item
+// sequentially so the status line shows clear per-file progress.
 async function uploadFiles(fileList) {
   const files = Array.from(fileList || []).filter(Boolean);
   if (!files.length) return;
@@ -479,6 +492,9 @@ async function uploadFiles(fileList) {
     newItems.length ? 'ok' : 'error');
 }
 
+// Calls /api/detect for one item. On success the first candidate becomes the
+// editable quad; on failure a padded default quad is offered so the user can
+// still correct it manually instead of starting from nothing.
 async function detectItem(item, quiet) {
   if (!item || !item.id || item.status === 'error') return;
   item.status = 'detecting';
@@ -525,6 +541,8 @@ async function detectItem(item, quiet) {
 
 // ---------------------------------------------------------------- 接受 / 丢弃
 
+// Sends the current (possibly hand-edited) quad to /api/crop and stores the
+// preview URL; the item only becomes exportable after this call succeeds.
 async function acceptItem(item, quiet) {
   if (!item || !item.quad || item.status === 'error') return false;
   try {
@@ -634,6 +652,8 @@ function renderExportResult(data) {
   }
 }
 
+// Exports every accepted item in one request. The backend reports failures per
+// item, so the result panel can list partial successes instead of hiding them.
 async function exportAll() {
   const accepted = state.items.filter((item) => item.status === 'accepted' && item.quad);
   if (!accepted.length) {
