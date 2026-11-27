@@ -3,6 +3,15 @@
 启动方式（在项目根目录）：
     python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 或直接双击 start.bat。
+
+Request flow (English)
+----------------------
+upload -> detect -> (optional) crop -> export. Every route first resolves the
+image record through ``_record``/``_load_record_image`` so a stale or unknown
+id returns 404/410 instead of a stack trace. Incoming quads are always
+validated and clipped by ``_validated_quad`` before touching OpenCV. Export
+fails per item rather than as a whole batch, so one bad region does not block
+the remaining files.
 """
 
 from __future__ import annotations
@@ -95,6 +104,11 @@ def _load_record_image(record: dict) -> np.ndarray:
 
 
 def _validated_quad(quad: list[list[float]], width: int, height: int) -> np.ndarray:
+    """Validate a client-supplied quad and clip it to the image bounds.
+
+    Rejects wrong shapes, non-finite numbers and degenerate (near-zero area)
+    quads, which would otherwise make the warp produce empty output.
+    """
     points = np.asarray(quad, dtype=np.float32)
     if points.shape != (4, 2):
         raise HTTPException(status_code=400, detail="quad 必须是 4 个 [x, y] 点")
@@ -110,6 +124,8 @@ def _validated_quad(quad: list[list[float]], width: int, height: int) -> np.ndar
 
 
 async def _read_limited(upload: UploadFile, limit_bytes: int) -> bytes:
+    """Read an upload in 1MB chunks and abort as soon as the size limit is hit,
+    so an oversized file never lands on disk."""
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -256,6 +272,8 @@ def api_export(payload: ExportIn) -> dict:
     options = payload.options.model_dump()
     raw_dir = (options.get("output_dir") or "").strip()
     if raw_dir:
+        # A custom output directory must be absolute: this prevents accidental
+        # writes relative to the server's working directory.
         out_dir = Path(raw_dir).expanduser()
         if not out_dir.is_absolute():
             raise HTTPException(
