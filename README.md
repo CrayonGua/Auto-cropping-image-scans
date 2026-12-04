@@ -1,178 +1,179 @@
-# 扫描件自动裁剪（Project 17 · Auto Cropping of Image Scans）
+# Auto Cropping of Image Scans (Project 17)
 
-一个本地运行的小工具：把扫描/拍摄的照片、明信片扫描成一张大图后，自动找出其中的照片区域，做**矩形裁剪 + 透视矫正**，再批量导出；自动检测不准时可以手动拖四角兜底。
+A small local tool: given a scan of one or more photos or postcards laid on a single sheet, it finds the photo regions automatically, performs **rectangular cropping with perspective correction**, and exports the crops in batch. When automatic detection is uncertain, the four corners can be adjusted by hand.
 
-技术栈：`HTML + CSS + 原生 JS` 前端 / `FastAPI` 接口层 / `OpenCV + NumPy + Pillow` 图像处理。
+Stack: `HTML + CSS + vanilla JS` frontend / `FastAPI` service layer / `OpenCV + NumPy + Pillow` image processing.
 
-> 说明：本项目做的是**矩形区域裁剪**，不是抠图。输出保留矩形边界，不做透明背景抠像。
+> Scope note: this project performs **rectangular region cropping**, not image matting. The output keeps a rectangular boundary and never produces a transparent background.
 
 ---
 
-## 1. 功能清单
+## 1. Feature list
 
-| 功能 | 状态 | 实现位置 |
+| Feature | Status | Implementation |
 | --- | --- | --- |
-| 多张图片导入（支持拖放） | 必做 | `app/static/app.js` `uploadFiles()` / `app/main.py` `POST /api/upload` |
-| 自动检测重点区域 | 必做 | `app/detector.py` `detect()` |
-| 自动矩形裁剪 + 透视矫正 | 必做 | `app/detector.py` `crop_region()` |
-| 检测失败的明确提示 | 必做 | `detect()` 返回 `reason`，前端状态条显示 |
-| 手动兜底编辑（拖四角 / 整体平移 / 旋转 90° / 多候选切换） | 加分 | `app/static/app.js` 画布拖拽逻辑 |
-| 结果对照与浏览 | 加分 | `app/static/app.js` `renderResults()` |
-| 批量导出 | 加分 | `app/main.py` `POST /api/export` |
-| 降采样（可选长边上限，只缩不放） | 文档要求 | `app/exporter.py` `downsample()` |
-| 水印（文字、九宫格位置、透明度、字号比例） | 文档要求 | `app/exporter.py` `add_watermark()` |
-| 自定义标签 + 文件名模板 | 文档要求 | `app/exporter.py` `build_stem()` |
-| 导出附带 sidecar JSON（记录来源与四角坐标） | 加分 | `app/exporter.py` `export_item()` |
-| 检测精度量化评估（IoU） | 加分 | `tools/eval.py` + `sample_data/` |
-| 端到端冒烟测试 | 加分 | `tools/smoke_test.py` |
-| 输出比例/宽高锁定（可选预设 1:1、4:3、A 系列；也可手填像素） | 加分 | `app/detector.py` `crop_region()` / 前端 `optRatio` `optWidth` `optHeight` |
-| 扫描滤镜（原始、文字锐化灰度、彩色增强），编辑器内实时预览 | 加分 | `app/filters.py` / 前端 `optFilter` |
+| Multi-image import (drag and drop supported) | Required | `app/static/app.js` `uploadFiles()` / `app/main.py` `POST /api/upload` |
+| Automatic region detection | Required | `app/detector.py` `detect()` |
+| Automatic rectangular crop with perspective correction | Required | `app/detector.py` `crop_region()` |
+| Explicit feedback when detection fails | Required | `detect()` returns `reason`; the frontend shows it in the status bar |
+| Manual fallback editing (drag corners / move the whole quad / rotate 90° / switch candidates) | Extension | Canvas drag logic in `app/static/app.js` |
+| Side-by-side result review | Extension | `app/static/app.js` `renderResults()` |
+| Batch export | Extension | `app/main.py` `POST /api/export` |
+| Downsampling (optional long-edge cap, shrink only) | Required by brief | `app/exporter.py` `downsample()` |
+| Watermark (text, nine-grid position, opacity, font scale) | Required by brief | `app/exporter.py` `add_watermark()` |
+| Custom labels and filename template | Required by brief | `app/exporter.py` `build_stem()` |
+| Sidecar JSON with source and corner coordinates | Extension | `app/exporter.py` `export_item()` |
+| Quantitative accuracy evaluation (IoU) | Extension | `tools/eval.py` + `sample_data/` |
+| End-to-end smoke test | Extension | `tools/smoke_test.py` |
+| Output size and aspect-ratio lock (presets 1:1, 4:3, A-series, or explicit pixels) | Extension | `app/detector.py` `crop_region()` / frontend `optRatio` `optWidth` `optHeight` |
+| Scan filters (original, text-sharpen grayscale, colour boost) with live preview | Extension | `app/filters.py` / frontend `optFilter` |
 
 ---
 
-## 2. 目录结构
+## 2. Repository layout
 
 ```
-专题项目/
-├── config.json              # 所有可调参数（检测阈值、上传限制、导出默认值）
+project-root/
+├── config.json              # every tunable parameter (detection thresholds, upload limits, export defaults)
 ├── requirements.txt
-├── start.bat                # 一键启动（装依赖 + 开服务 + 开浏览器）
+├── start.bat                # one-click start (install deps + start service + open browser)
 ├── README.md
 ├── app/
-│   ├── config.py            # 读取 config.json（缺字段时回落到默认值）
-│   ├── storage.py           # 上传记录持久化（data/manifest.json）
-│   ├── detector.py          # 检测 + 透视裁剪（核心算法）
-│   ├── exporter.py          # 降采样 / 水印 / 命名 / 写盘
-│   ├── main.py              # FastAPI 路由与静态资源挂载
+│   ├── config.py            # loads config.json (falls back to defaults for missing keys)
+│   ├── storage.py           # upload ledger persistence (data/manifest.json)
+│   ├── detector.py          # detection + perspective crop (core algorithm)
+│   ├── exporter.py          # downsampling / watermark / naming / writing to disk
+│   ├── filters.py           # image post-processing presets
+│   ├── main.py              # FastAPI routes and static mounts
 │   └── static/              # index.html / style.css / app.js
 ├── tools/
-│   ├── make_demo_data.py    # 生成合成扫描样本 + 真值
-│   ├── eval.py              # 用 IoU 评估检测精度，输出 eval_report.csv
-│   └── smoke_test.py        # 走 HTTP 层的端到端自测
+│   ├── make_demo_data.py    # generates synthetic scan samples and ground truth
+│   ├── eval.py              # IoU accuracy evaluation, writes eval_report.csv
+│   └── smoke_test.py        # end-to-end self-test through the HTTP layer
 ├── sample_data/
-│   ├── images/              # 6 张合成样本
-│   └── labels/              # 5 份真值（scan_03 为双区域样本，无真值）
-└── data/                    # 运行时生成：uploads / previews / crops / exports / manifest.json
+│   ├── images/              # 6 synthetic samples
+│   └── labels/              # 6 ground-truth files, 7 annotated regions in total
+└── data/                    # generated at runtime: uploads / previews / crops / exports / manifest.json
 ```
 
 ---
 
-## 3. 快速开始
+## 3. Quick start
 
-### 方式一：双击 `start.bat`
+### Option 1: double-click `start.bat`
 
-会依次：切 UTF-8 代码页 → 安装依赖 → 延时 3 秒后打开 `http://127.0.0.1:8000` → 启动服务。
+It switches to the UTF-8 code page, installs the dependencies, waits three seconds, opens `http://127.0.0.1:8000`, and starts the service.
 
-### 方式二：手动
+### Option 2: manual
 
 ```bash
-cd 专题项目
+cd project-root
 pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-然后浏览器打开 <http://127.0.0.1:8000>。
+Then open <http://127.0.0.1:8000> in a browser.
 
-环境要求：Python 3.10+（开发验证于 3.13）、Windows / macOS / Linux 均可。首次安装 `opencv-python` 约需几十 MB。
-
----
-
-## 4. 使用流程
-
-1. 点「导入图片」或直接把文件拖进窗口（支持 jpg/jpeg/png/webp/bmp，单张 ≤ 60MB，一次 ≤ 30 张）。
-2. 每张图自动检测，左侧列表显示状态：绿色=检测成功，橙色=置信度偏低/未检出，灰色=已丢弃。
-3. 中间画布显示检测到的四边形（青色框 + 四角手柄）：
-   - 拖动角点微调；在框内拖动可整体平移；
-   - 多区域图片可在右上角候选条里切换；
-   - 点「旋转 90°」修正方向。
-4. 点「接受」生成裁剪成品；右侧「成品」栏显示结果，可全屏对照原图。
-5. 底部设置导出参数：格式（jpg/png）、质量、降采样长边、水印文字/位置/透明度、标签、文件名模板、输出目录。
-6. 点「导出全部已接受」批量写出文件（默认写到 `data/exports/<时间戳>/`）。
-
-文件名模板支持四个占位符：`{name}` 原文件名、`{index}` 序号、`{label}` 自定义标签、`{date}` 导出日期（如 `20261102`）。
+Requirements: Python 3.10+ (developed and verified on 3.13); Windows, macOS or Linux. The first `opencv-python` install downloads a few tens of megabytes.
 
 ---
 
-## 5. 算法说明
+## 4. Usage flow
 
-检测在缩放到长边 ≤ `detect_max_side`（默认 1600）的灰度图上进行，坐标最后按比例还原到原图，裁剪始终在**原分辨率**上做。
+1. Click "Import images" or drag files into the window (jpg/jpeg/png/webp/bmp, up to 60 MB per file, up to 30 files per batch).
+2. Every image is detected automatically and the list on the left shows its status: green = detected, amber = low confidence or nothing found, grey = discarded.
+3. The centre canvas shows the detected quadrilateral (cyan outline with corner handles):
+   - drag a corner to fine-tune it; drag inside the quad to move the whole region;
+   - for images with several regions, switch between candidates in the top-right strip;
+   - click "Rotate 90°" to correct orientation.
+4. Click "Accept" to produce a crop; the "Results" panel on the right shows it and can be viewed full-screen against the original.
+5. Set the export options at the bottom: format (jpg/png), quality, long-edge downsample limit, watermark text/position/opacity, label, filename template, output directory.
+6. Click "Export all accepted" to write the files in batch (by default to `data/exports/<timestamp>/`).
 
-三条候选策略并行，合并后按包围盒重合度去重（IoU > 0.6 只留置信度高的）：
+The filename template supports four placeholders: `{name}` original filename, `{index}` sequence number, `{label}` custom label, `{date}` export date (for example `20261102`).
 
-| 策略 | 做法 | 适用 |
+---
+
+## 5. Algorithm
+
+Detection runs on a grayscale copy scaled so that its long edge is at most `detect_max_side` (1600 by default). Coordinates are scaled back to the original image afterwards, and cropping always happens at **original resolution**.
+
+Three candidate strategies run and their results are merged, then de-duplicated by bounding-box overlap (above IoU 0.6 only the higher-confidence candidate is kept):
+
+| Strategy | Method | Works when |
 | --- | --- | --- |
-| A 底色差 | 取画面四周 5% 边框带的中位色作背景估计，逐像素算最大通道差，阈值取 `max(8, median + 2.5 × 1.4826 × MAD)`（自适应噪声），再闭/开运算、找外轮廓 | 卡片与背景有色差 |
-| B Canny 边缘 | 以灰度中位数自适应上下阈值提边，膨胀 + 闭运算把边连成环，找外轮廓 | 白底白卡等低对比场景 |
-| C 梯度兜底 | A、B 都没结果时，Sobel 幅值 > `max(18, p90)` 取强梯度，重闭运算成环 | 背景估计完全失效 |
+| A Background contrast | Estimate the background from the median colour of a 5% border band, compute the maximum per-pixel channel difference, threshold at `max(8, median + 2.5 × 1.4826 × MAD)` (noise-adaptive), then close/open and find outer contours | Card differs in colour from the background |
+| B Canny edges | Adaptive hysteresis thresholds derived from the grayscale median, dilate and close to join edges into rings, find outer contours | Low-contrast cases such as a white card on white |
+| C Gradient fallback | When A and B both fail, take strong gradients above `max(18, p90)`, re-close into rings | Background estimation fails completely |
 
-轮廓 → 四边形的规则：
+Contour-to-quadrilateral rules:
 
-- 面积占比需在 `[min_area_ratio, max_area_ratio]` = `[1.5%, 92%]` 内；
-- 凸包实心度（轮廓面积 / 凸包面积）≥ `min_solidity` = 0.85，排除树状/镂空轮廓；
-- `cv2.approxPolyDP` 从 eps=0.015 递增到 0.16 找恰好 4 点的凸四边形；找不到则退化为 `minAreaRect`；
-- 置信度 = `0.45 × 填充度 + 0.55 × 四边梯度支持度`（沿四条边采样 Sobel 幅值，除以 p99 归一化）；
-- 低于 `min_confidence` = 0.45 时仍返回候选，但标记 `low_confidence` 让前端提示。
+- area ratio must fall inside `[min_area_ratio, max_area_ratio]` = `[1.5%, 92%]`;
+- convex-hull solidity (contour area / hull area) must be at least `min_solidity` = 0.85, which rejects tree-like or hollow contours;
+- `cv2.approxPolyDP` is tried with epsilon from 0.015 up to 0.16 to find a convex quadrilateral with exactly four points; if none is found the result degrades to `minAreaRect`;
+- confidence = `0.45 × fill ratio + 0.55 × edge support` (Sobel magnitude sampled along the four sides, normalised by p99);
+- a candidate below `min_confidence` = 0.45 is still returned but flagged `low_confidence` so the frontend can warn.
 
-裁剪：`order_quad` 用 sum/diff 把四角排成 TL→TR→BR→BL，`getPerspectiveTransform` + `warpPerspective` 输出正向矩形；输出宽高取对边长度的较大值；额外向内收缩 `inset_px`（默认 2px）避免带进背景残留。
+Cropping: `order_quad` sorts the corners into TL→TR→BR→BL using sum/difference, then `getPerspectiveTransform` + `warpPerspective` produce an upright rectangle. The output width and height take the longer of each pair of opposite sides. The region is inset by `inset_px` (2 px by default) so background residue is trimmed away.
 
-读图用 Pillow（`ImageOps.exif_transpose` 修正手机拍摄方向），写图用 `cv2.imencode` + `tofile`，避开 OpenCV 在 Windows 下读不了中文路径的问题。
+Images are read with Pillow (`ImageOps.exif_transpose` corrects phone orientation) and written with `cv2.imencode` + `tofile`, which avoids OpenCV failing on non-ASCII paths on Windows.
 
 ---
 
-## 6. config.json 参数
+## 6. config.json parameters
 
-| 参数 | 默认 | 含义 |
+| Parameter | Default | Meaning |
 | --- | --- | --- |
-| `detector.detect_max_side` | 1600 | 检测时缩放的最长边；越大越准、越慢 |
-| `detector.border_ratio` | 0.05 | 估计背景色时取四周多宽的边框带（占短边比例） |
-| `detector.min_area_ratio` | 0.015 | 候选区域最小面积占比 |
-| `detector.max_area_ratio` | 0.92 | 候选区域最大面积占比（防止把整张图当目标） |
-| `detector.min_solidity` | 0.85 | 最小实心度，滤掉不规则轮廓 |
-| `detector.close_kernel` | 9 | 策略 A 的闭运算核大小 |
-| `detector.max_regions` | 4 | 单张图最多返回几个候选区域 |
-| `detector.min_confidence` | 0.45 | 低于此值判为「置信度不足」 |
-| `detector.inset_px` | 2 | 裁剪时四边向内收缩的像素数 |
-| `upload.max_files` | 30 | 单次上传张数上限 |
-| `upload.max_file_mb` | 60 | 单张文件大小上限 |
-| `upload.preview_max_side` | 1600 | 前端预览图最长边 |
-| `upload.allowed_ext` | jpg/jpeg/png/webp/bmp | 允许的扩展名 |
-| `export.default_format` | jpg | 默认导出格式 |
-| `export.default_quality` | 92 | 默认 JPEG 质量 |
-| `export.write_sidecar` | true | 默认是否写同名 .json |
+| `detector.detect_max_side` | 1600 | Long edge of the image used for detection; larger is more accurate but slower |
+| `detector.border_ratio` | 0.05 | Width of the border band used to estimate the background (fraction of the short edge) |
+| `detector.min_area_ratio` | 0.015 | Minimum area ratio of a candidate region |
+| `detector.max_area_ratio` | 0.92 | Maximum area ratio of a candidate (stops the whole sheet being treated as a target) |
+| `detector.min_solidity` | 0.85 | Minimum solidity; filters out irregular contours |
+| `detector.close_kernel` | 9 | Closing kernel size used by strategy A |
+| `detector.max_regions` | 4 | Maximum number of candidate regions returned per image |
+| `detector.min_confidence` | 0.45 | Below this value the result is treated as low confidence |
+| `detector.inset_px` | 2 | Number of pixels each side is inset during cropping |
+| `upload.max_files` | 30 | Maximum number of files per upload |
+| `upload.max_file_mb` | 60 | Maximum file size |
+| `upload.preview_max_side` | 1600 | Long edge of the preview image served to the frontend |
+| `upload.allowed_ext` | jpg/jpeg/png/webp/bmp | Accepted extensions |
+| `export.default_format` | jpg | Default export format |
+| `export.default_quality` | 92 | Default JPEG quality |
+| `export.write_sidecar` | true | Whether a same-named .json sidecar is written by default |
 
-改完 `config.json` 需重启服务生效。
+`config.json` changes take effect after restarting the service.
 
 ---
 
-## 7. API 接口
+## 7. API
 
-| 方法 + 路径 | 请求 | 返回 |
+| Method and path | Request | Response |
 | --- | --- | --- |
 | `GET /api/health` | — | `{ok, time}` |
-| `GET /api/config` | — | 上传限制与导出默认值（前端初始化用） |
-| `POST /api/upload` | multipart，字段名 `files`（可多个） | `{items: [{id, name, url, width, height}]}`，单个失败项含 `error` |
+| `GET /api/config` | — | Upload limits and export defaults (used by the frontend on start-up) |
+| `POST /api/upload` | multipart, field name `files` (may repeat) | `{items: [{id, name, url, width, height}]}`; a failed item carries `error` |
 | `POST /api/detect` | `{image_id}` | `{status: ok/failed, reason: null/no_region/low_confidence, regions: [{quad, confidence, area_ratio}], width, height, detect_ms}` |
-| `POST /api/crop` | `{image_id, quad: [[x,y]×4], rotate: 0/90/180/270}` | `{url, width, height}` |
+| `POST /api/crop` | `{image_id, quad: [[x,y]×4], rotate: 0/90/180/270, target_width?, target_height?, aspect_ratio?, filter_mode?}` | `{url, width, height}` |
 | `POST /api/export` | `{items: [{image_id, quad, rotate}], options: {...}}` | `{output_dir, files: [{name, path, width, height}], errors, count}` |
 
-`quad` 使用**原图像素坐标**，按 TL→TR→BR→BL 顺序最稳（服务端会做顺序整理与边界裁剪）。`options` 字段见 `app/main.py` 的 `ExportOptions`。
+`quad` uses **original-image pixel coordinates** and is most reliable in TL→TR→BR→BL order (the server re-orders and clamps it anyway). See `ExportOptions` in `app/main.py` for the `options` fields.
 
-静态资源：`/media/*` 指向 `data/`（预览图、裁剪结果），`/` 指向前端页面。
+Static resources: `/media/*` maps to `data/` (previews and crops), `/` maps to the frontend page.
 
 ---
 
-## 8. 评估方法与本项目结果
+## 8. Evaluation method and results
 
-`tools/eval.py` 的评估方式：
+How `tools/eval.py` measures accuracy:
 
-- 真值格式：与图片同名的 `.json`，内容为 `{"quad": [[x,y]×4]}`（原图像素坐标）；
-- 预测取置信度/面积最大的候选；
-- 把预测与真值多边形缩放到长边 ≤ 1200 的掩膜上，用 `cv2.fillPoly` 计算**多边形 IoU**；
-- 判定：IoU ≥ 0.85 记为成功，0.70–0.85 记为部分成功，其余失败。
+- ground truth is a `.json` file named after the image, containing `{"quad": [[x,y]×4]}` in original-image pixel coordinates;
+- the prediction is the candidate with the highest confidence or largest area;
+- prediction and ground-truth polygons are scaled onto a mask whose long edge is at most 1200, and **polygon IoU** is computed with `cv2.fillPoly`;
+- IoU ≥ 0.85 counts as success, 0.70–0.85 as partial, anything lower as failure.
 
-本项目在 `sample_data/`（**6 张合成扫描图，7 个标注区域**）上的结果：
+Results for this project on `sample_data/` (**6 synthetic scans, 7 annotated regions**):
 
-| 图片 | IoU | 状态 |
+| Image | IoU | Status |
 | --- | --- | --- |
 | scan_01_white_card | 0.9954 | ok |
 | scan_02_postcard_dark | 0.9775 | ok |
@@ -180,50 +181,50 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 | scan_04_white_on_white | 0.9834 | ok |
 | scan_05_perspective | 0.9979 | ok |
 | scan_06_small_print | 0.9854 | ok |
-| **汇总** | **平均 0.9901** | **ok=7, partial=0, fail=0** |
+| **Summary** | **mean 0.9901** | **ok=7, partial=0, fail=0** |
 
-`scan_03_two_photos` 是双区域样本，含 2 个标注区域，两个候选均正确匹配；最差单区域 IoU 为 0.9775。
+`scan_03_two_photos` is a two-region sample with 2 annotated regions; both candidates matched correctly. The worst single-region IoU is 0.9775.
 
-复现：
+Reproduce:
 
 ```bash
-python tools/make_demo_data.py    # 重新生成合成样本与真值
-python tools/eval.py              # 打印表格并写 eval_report.csv
-python tools/smoke_test.py        # 端到端 HTTP 自测，应 13/13 PASS
+python tools/make_demo_data.py    # regenerate the synthetic samples and ground truth
+python tools/eval.py              # print the table and write eval_report.csv
+python tools/smoke_test.py        # end-to-end HTTP self-test, should report 13/13 PASS
 ```
 
-> **重要声明**：上述数字来自**合成样本**，背景/卡片用渐变与噪声程序生成，不能代表真实扫描件的难度。要在报告里给出可信结论，请用同一格式自建真实标注集：把真实扫描图放入 `sample_data/images/`（或另建目录），用任意标注工具（LabelMe、CVAT，或本工具手动拖角后把 quad 存成 json）产出同名 `.json`，再改 `tools/eval.py` 的输入目录运行。真实数据上预计会出现白底白卡、卡片叠压、非矩形目标等失败情况。
+> **Important caveat**: these numbers come from **synthetic samples** whose backgrounds and cards are generated with gradients and noise, so they do not represent the difficulty of a real scan. To make a credible claim in a report, build a real annotated set in the same format: put real scans in `sample_data/images/` (or a separate directory), annotate them with any tool (LabelMe, CVAT, or this tool's manual corner drag saved as a quad json), point `tools/eval.py` at that directory, and rerun. Expect failures on white-on-white cards, overlapping cards and non-rectangular targets.
 
 ---
 
-## 9. 已知限制
+## 9. Known limitations
 
-- **不支持** TIFF / HEIC / RAW；单张上限 60MB。
-- 白底白卡、极低对比度、强反光时可能漏检或框偏，需手动拖角兜底。
-- 多张卡片互相叠压时，可能只识别到最外层轮廓。
-- 非矩形目标（圆盘、不规则照片）会被退化成最小外接旋转矩形。
-- 卡片本身有粗白边时，边界可能落在白边内侧或外侧，取决于对比度；可在接受前手动外扩。
-- 不做内容级修复（去网纹、去灰尘、自动色彩校正）。
-- 服务是**单机本地工具**：无用户系统、无并发控制，`manifest.json` 为简单 JSON 持久化，不适合多用户同时使用。
-- 输出目录必须是绝对路径（安全校验，防止意外覆盖）。
-
----
-
-## 10. 后续可扩展方向
-
-1. 接入 OCR/内容识别，自动判断卡片类型并打标签。
-2. 用真实标注集训练一个轻量分割模型（如 U-Net / MobileNet 分割头）替换纯几何检测。
-3. 批量任务队列 + 进度条 + 断点续跑（当前是同步逐张处理）。
-4. 拖入文件夹、按子目录保持输出结构。
-5. 导出 PDF 拼版 / 联系表（contact sheet）。
-6. 打包成单文件桌面应用（PyInstaller + 本地端口自启）。
+- **Not supported**: TIFF / HEIC / RAW; the per-file limit is 60 MB.
+- White-on-white cards, very low contrast and strong glare can cause missed detections or offset boxes; adjust the corners by hand.
+- When several cards overlap, only the outermost contour may be found.
+- Non-rectangular targets (round discs, irregular photos) degrade to a minimum-area rotated rectangle.
+- If a card has a thick white border, the boundary may land inside or outside it depending on contrast; expand it manually before accepting.
+- No content-level restoration (descreening, dust removal, automatic colour correction).
+- The service is a **single-machine local tool**: no user accounts and no concurrency control; `manifest.json` is simple JSON persistence, so it is not designed for several users at once.
+- The output directory must be an absolute path (a safety check that prevents accidental overwrites).
 
 ---
 
-## 11. 交付/交接要点
+## 10. Possible extensions
 
-- 所有可调参数集中在 `config.json`，不需要改代码就能适配不同扫描仪背景。
-- 算法入口是 `app/detector.py::detect`，输入 BGR 数组 + 配置字典，输出 `(regions, reason)`，与 Web 层解耦，可单独调用/替换。
-- 接口契约在第 7 节；前端只通过这四个接口与后端交互，改前端不影响算法。
-- 运行时数据全部落在 `data/`，删除该目录即可清空所有上传与导出记录（`exports/` 下若有手动指定目录的文件不会被删）。
-- 验证命令：`tools/eval.py`（精度）与 `tools/smoke_test.py`（链路），改动算法后两者都应重跑。
+1. Add OCR or content recognition to classify cards automatically and apply labels.
+2. Replace pure geometric detection with a lightweight segmentation model trained on a real annotated set (for example a U-Net or a MobileNet segmentation head).
+3. Batch job queue with a progress bar and resume-after-interruption (processing is synchronous, one image at a time, today).
+4. Accept a dropped folder and mirror its subdirectory structure in the output.
+5. Export PDF contact sheets or print layouts.
+6. Package as a single-file desktop application (PyInstaller plus an auto-started local port).
+
+---
+
+## 11. Handover notes
+
+- Every tunable parameter lives in `config.json`, so a different scanner background can be accommodated without touching code.
+- The algorithm entry point is `app/detector.py::detect`: it takes a BGR array plus the config dictionary and returns `(regions, reason)`. It is decoupled from the web layer and can be called or replaced on its own.
+- The interface contract is section 7; the frontend talks to the backend only through those endpoints, so changing the frontend cannot affect the algorithm.
+- All runtime data lands in `data/`; deleting that directory clears every upload and export record (files written to a manually specified output directory under `exports/` are not removed).
+- Verification commands: `tools/eval.py` for accuracy and `tools/smoke_test.py` for the pipeline. Both should be rerun after any algorithm change.
