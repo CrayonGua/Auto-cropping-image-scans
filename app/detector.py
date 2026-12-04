@@ -1,22 +1,7 @@
-"""ROI 检测与透视裁剪（OpenCV 实现）。
+"""Detect candidate regions and create perspective-corrected crops.
 
-整体思路（两条候选策略，取置信度高的结果）：
-    策略 A（底色差）：估计图片四周底色 -> 与底色差异大的区域 -> Otsu 二值化
-                     -> 形态学闭/开运算 -> 外轮廓 -> 四边形逼近
-    策略 B（边缘）：  Canny 边缘 -> 膨胀/闭运算把边连成闭环 -> 外轮廓 -> 四边形逼近
-策略 B 主要用来兜底“白底上的白卡片”这种策略 A 看不见的情况。
-
-Pipeline overview (English)
----------------------------
-1. Normalise the image: downscale so the long edge is <= ``detect_max_side``,
-   convert to grayscale and blur. All work below happens on this small copy.
-2. Run candidate generators (A background difference, B Canny edges, and C
-   strong-gradient fallback when neither A nor B yields anything).
-3. Convert each surviving contour into a convex quadrilateral, score it with a
-   fill-ratio/edge-support confidence, de-duplicate overlapping results and
-   keep the largest ``max_regions`` candidates.
-4. Map the coordinates back to the original resolution. Cropping always happens
-   on the full-resolution image, never on the downscaled copy.
+The detector uses background-colour difference and Canny-edge strategies. A
+Sobel-gradient fallback runs only when neither strategy returns a candidate.
 """
 
 from __future__ import annotations
@@ -44,13 +29,13 @@ class Region:
         }
 
 
-# ---------------------------------------------------------------- 读写图片
+# ---------------------------------------------------------------- Image I/O
 
 def load_bgr(path: str | Path) -> np.ndarray:
-    """用 Pillow 读图，顺带修正 EXIF 方向。
+    """Read an image with Pillow and apply its EXIF orientation.
 
-    不用 cv2.imread 的原因：它读不了中文/非 ASCII 路径，也不处理 EXIF 旋转，
-    会导致“显示方向”和“坐标”错位。
+    This keeps the displayed image orientation consistent with crop coordinates
+    and supports non-ASCII file paths.
     """
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im)
@@ -61,10 +46,10 @@ def load_bgr(path: str | Path) -> np.ndarray:
 
 
 def save_png(path: str | Path, bgr: np.ndarray) -> None:
-    """cv2.imencode 配合 tofile 写入，兼容非 ASCII 路径。"""
+    """Encode and write a PNG while supporting non-ASCII file paths."""
     ok, buf = cv2.imencode(".png", bgr)
     if not ok:
-        raise RuntimeError("PNG 编码失败")
+        raise RuntimeError("PNG encoding failed")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     buf.tofile(str(path))
 
@@ -79,13 +64,13 @@ def fit_long_side(bgr: np.ndarray, max_side: int) -> np.ndarray:
     return cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
 
 
-# ---------------------------------------------------------------- 几何工具
+# ---------------------------------------------------------------- Geometry
 
 def order_quad(points: np.ndarray | list) -> np.ndarray:
-    """把四个点整理成 左上 -> 右上 -> 右下 -> 左下。"""
+    """Order four corners as top-left, top-right, bottom-right, bottom-left."""
     pts = np.asarray(points, dtype=np.float32).reshape(-1, 2)
     if pts.shape[0] != 4:
-        raise ValueError("四边形必须正好 4 个点")
+        raise ValueError("A quadrilateral must contain exactly four points.")
     if len(np.unique(pts, axis=0)) < 4:
         center = pts.mean(axis=0)
         angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
@@ -122,7 +107,7 @@ def bbox_iou(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def dedupe(regions: list[Region]) -> list[Region]:
-    """同一张卡片常被两条策略各检一次，按包围盒重合度去重，保留置信度高的。"""
+    """Remove overlapping candidates and keep the one with the higher confidence."""
     kept: list[Region] = []
     for region in sorted(regions, key=lambda r: -r.confidence):
         quad = np.asarray(region.quad, dtype=np.float32)
@@ -132,10 +117,10 @@ def dedupe(regions: list[Region]) -> list[Region]:
     return kept
 
 
-# ---------------------------------------------------------------- 检测主流程
+# ---------------------------------------------------------------- Detection
 
 def detect(image_bgr: np.ndarray, cfg: dict[str, Any]) -> tuple[list[Region], str | None]:
-    """返回 (候选区域列表, 失败原因)。失败原因 None 表示检测成功。"""
+    """Return candidate regions and an optional reason when no reliable result exists."""
     original_h, original_w = image_bgr.shape[:2]
     max_side = int(cfg["detect_max_side"])
     scale = min(1.0, max_side / float(max(original_h, original_w)))
@@ -159,7 +144,7 @@ def detect(image_bgr: np.ndarray, cfg: dict[str, Any]) -> tuple[list[Region], st
         candidates += _from_gradient(gray, cfg)
 
     regions = dedupe(candidates)
-    # 坐标要还原到原图像素，后续裁剪一律在原分辨率的图上做
+    # Restore coordinates to the original image; crops use full-resolution pixels.
     if scale != 1.0:
         for region in regions:
             region.quad = [[x / scale, y / scale] for x, y in region.quad]
@@ -176,12 +161,6 @@ def detect(image_bgr: np.ndarray, cfg: dict[str, Any]) -> tuple[list[Region], st
 
 
 def _background_color(bgr: np.ndarray, border_ratio: float) -> np.ndarray:
-    """Estimate the background colour from the four border bands.
-
-    Only the outermost ``border_ratio`` fraction of the short side is sampled,
-    and the median over all four bands is used so that a small object touching
-    one edge cannot shift the estimate.
-    """
     h, w = bgr.shape[:2]
     band = max(2, int(min(h, w) * border_ratio))
     samples = np.concatenate(
@@ -198,24 +177,15 @@ def _background_color(bgr: np.ndarray, border_ratio: float) -> np.ndarray:
 def _from_background_diff(
     small: np.ndarray, gray: np.ndarray, cfg: dict[str, Any]
 ) -> list[Region]:
-    """Strategy A: segment pixels whose colour clearly differs from the background.
-
-    The per-pixel score is the maximum absolute channel difference to the
-    estimated background colour, thresholded by the noise level measured on the
-    border band (see ``_noise_threshold``). Morphological closing then fills
-    holes (e.g. printed text) and opening removes specks. If even the strongest
-    difference is tiny, the strategy gives up and lets the edge strategy decide.
-    """
     background = _background_color(small, float(cfg["border_ratio"]))
     diff = np.abs(small.astype(np.float32) - background.reshape(1, 1, 3)).max(axis=2)
     diff = np.clip(diff, 0, 255).astype(np.uint8)
     diff = cv2.GaussianBlur(diff, (5, 5), 0)
-    # 底色和内容几乎同色时这条策略不可靠，交给边缘策略
+    # Edge detection is more useful when foreground and background colours are similar.
     if int(diff.max()) < 12:
         return []
 
-    # 阈值由“画面四周底色噪声”决定，而不是 Otsu：
-    # Otsu 在低对比度（白底白卡）时会把卡片内部误判为背景，导致只切到一小块。
+    # Estimate the threshold from border noise. Otsu can miss a large low-contrast card.
     threshold = _noise_threshold(diff, float(cfg["border_ratio"]))
     _, mask = cv2.threshold(diff, threshold, 255, cv2.THRESH_BINARY)
     k = int(cfg["close_kernel"])
@@ -230,7 +200,7 @@ def _from_background_diff(
 
 
 def _noise_threshold(diff: np.ndarray, border_ratio: float) -> float:
-    """用四周底色区域的噪声水平估算阈值：median + 2.5 * 稳健标准差。"""
+    """Estimate a threshold from the median border noise and robust deviation."""
     height, width = diff.shape[:2]
     band = max(4, int(min(height, width) * max(border_ratio, 0.03)))
     border = np.concatenate(
@@ -246,7 +216,7 @@ def _noise_threshold(diff: np.ndarray, border_ratio: float) -> float:
 
 
 def _from_gradient(gray: np.ndarray, cfg: dict[str, Any]) -> list[Region]:
-    """最后兜底：直接找强梯度并闭合成环，适合底色估计失效的场景。"""
+    """Use strong gradients as a final fallback when the other strategies find nothing."""
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     magnitude = cv2.magnitude(gx, gy)
@@ -262,13 +232,6 @@ def _from_gradient(gray: np.ndarray, cfg: dict[str, Any]) -> list[Region]:
 
 
 def _from_edges(gray: np.ndarray, cfg: dict[str, Any]) -> list[Region]:
-    """Strategy B: build closed loops out of Canny edges.
-
-    Canny thresholds are derived from the global median brightness so the same
-    code works for dark and bright scans. Edges are dilated and closed before
-    contour extraction; a nearly empty edge map is treated as "no evidence" and
-    returns no candidates instead of noise.
-    """
     median = float(np.median(gray))
     lower = int(max(0, 0.66 * median))
     upper = int(min(255, 1.33 * median + 15))
@@ -285,15 +248,6 @@ def _regions_from_contours(
     contours: tuple, gray: np.ndarray, shape: tuple[int, int], cfg: dict[str, Any],
     fill_bonus: bool,
 ) -> list[Region]:
-    """Turn raw contours into scored quadrilateral candidates.
-
-    Each contour is filtered by area ratio and convex-hull solidity, then
-    approximated as a quad (``_quad_from_contour``). Confidence combines the
-    fill ratio (how tightly the hull covers the quad) with the edge support
-    measured along the four sides. ``fill_bonus`` is only enabled for the
-    background-difference strategy because its mask already represents a solid
-    region; for edge-based strategies the fill ratio is not informative.
-    """
     height, width = shape
     image_area = float(height * width)
     regions: list[Region] = []
@@ -335,12 +289,6 @@ def _regions_from_contours(
 
 
 def _quad_from_contour(contour: np.ndarray) -> np.ndarray | None:
-    """Approximate a contour with a convex quadrilateral.
-
-    eps is increased step by step until the polygon approximation has exactly
-    four convex vertices. Contours with too many border artefacts rarely hit
-    that condition, so ``minAreaRect`` is used as the final fallback.
-    """
     perimeter = cv2.arcLength(contour, True)
     if perimeter <= 0:
         return None
@@ -348,7 +296,7 @@ def _quad_from_contour(contour: np.ndarray) -> np.ndarray | None:
         approx = cv2.approxPolyDP(contour, float(eps) * perimeter, True)
         if len(approx) == 4 and cv2.isContourConvex(approx):
             return approx.reshape(4, 2).astype(np.float32)
-    # 退化为最小外接旋转矩形（轮廓边缘毛刺太多时的兜底）
+    # Fall back to the minimum-area rotated rectangle for noisy contours.
     rect = cv2.minAreaRect(contour)
     if min(rect[1]) < 4:
         return None
@@ -356,7 +304,7 @@ def _quad_from_contour(contour: np.ndarray) -> np.ndarray | None:
 
 
 def _edge_support(gray: np.ndarray, quad: np.ndarray, samples: int = 40) -> float:
-    """沿四条边采样梯度强度，作为“这条边真的是物体边界”的置信度依据。"""
+    """Sample edge gradients as a heuristic measure of boundary support."""
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     magnitude = cv2.magnitude(gx, gy)
@@ -377,7 +325,27 @@ def _edge_support(gray: np.ndarray, quad: np.ndarray, samples: int = 40) -> floa
     return float(np.clip(0.5 * mean_score + 0.5 * median_score, 0.0, 1.0))
 
 
-# ---------------------------------------------------------------- 裁剪
+# ---------------------------------------------------------------- Cropping
+
+def _resolve_output_size(
+    nat_w: float,
+    nat_h: float,
+    target_width: int | None,
+    target_height: int | None,
+    aspect_ratio: float | None,
+) -> tuple[float, float]:
+    """Decide final output (width, height) from user overrides or natural edges."""
+    if target_width and target_height:
+        if target_width > 0 and target_height > 0:
+            return float(target_width), float(target_height)
+    if aspect_ratio and aspect_ratio > 0:
+        ratio = float(aspect_ratio)
+        longest = max(nat_w, nat_h)
+        if nat_w >= nat_h:
+            return longest, longest / ratio
+        return longest * ratio, longest
+    return nat_w, nat_h
+
 
 def crop_region(
     image_bgr: np.ndarray,
@@ -385,8 +353,19 @@ def crop_region(
     inset_px: float = 0.0,
     rotate: int = 0,
     max_long_edge: int | None = None,
+    flip_h: bool = False,
+    flip_v: bool = False,
+    target_width: int | None = None,
+    target_height: int | None = None,
+    aspect_ratio: float | None = None,
 ) -> np.ndarray:
-    """按四点做透视裁剪；inset_px 向内收缩，避免把背景带进来。"""
+    """Perspective-crop an image from four corners with an optional inward inset.
+
+    Output size resolution, in order:
+      1. ``target_width`` and ``target_height`` if both are positive integers.
+      2. ``aspect_ratio`` (width / height) locked to the longer detected edge.
+      3. Natural edge lengths of the input quadrilateral (default behaviour).
+    """
     height, width = image_bgr.shape[:2]
     q = order_quad(quad)
     q[:, 0] = np.clip(q[:, 0], 0, width - 1)
@@ -399,10 +378,12 @@ def crop_region(
         q = center + (q - center) * factor[:, None]
 
     top_left, top_right, bottom_right, bottom_left = q
-    out_w = max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left))
-    out_h = max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right))
-    target_w = max(1, int(round(out_w)))
-    target_h = max(1, int(round(out_h)))
+    nat_w = max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left))
+    nat_h = max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right))
+
+    target_w, target_h = _resolve_output_size(nat_w, nat_h, target_width, target_height, aspect_ratio)
+    target_w = max(1, int(round(target_w)))
+    target_h = max(1, int(round(target_h)))
 
     destination = np.array(
         [[0, 0], [target_w - 1, 0], [target_w - 1, target_h - 1], [0, target_h - 1]],
@@ -415,9 +396,14 @@ def crop_region(
     )
 
     if rotate:
-        k = -((int(rotate) // 90) % 4)  # 顺时针
+        k = -((int(rotate) // 90) % 4)  # Clockwise.
         if k:
             output = np.ascontiguousarray(np.rot90(output, k))
+
+    if flip_h:
+        output = cv2.flip(output, 1)
+    if flip_v:
+        output = cv2.flip(output, 0)
 
     if max_long_edge:
         output = fit_long_side(output, int(max_long_edge))
